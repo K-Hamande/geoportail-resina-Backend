@@ -288,7 +288,13 @@ public class AnpticStatusService {
 
     private record QualiteReseau(String label, String niveau) {}
 
-    private static Double parseNombre(String texte) {
+    // Public : reutilise par SiteStatusSnapshotService pour appliquer la
+    // MEME regle "trafic reel" (voir ce service) a TOUS les calculs de
+    // statut ANPTIC, pas seulement a cette page - retour utilisateur
+    // (rapport de test, anomalie A03) : Mon site et Alertes/Carte
+    // affichaient des statuts differents pour le meme site, car seul ce
+    // service appliquait cette regle jusqu'ici.
+    public static Double parseNombre(String texte) {
         if (texte == null || texte.isBlank()) {
             return null;
         }

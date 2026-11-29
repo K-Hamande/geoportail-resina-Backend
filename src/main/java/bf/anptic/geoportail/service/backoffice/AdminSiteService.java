@@ -81,6 +81,11 @@ public class AdminSiteService {
 
     public SiteAdminResponse createOrUpdateSite(SiteAdminRequest request, String auteur, Authentication authentication) {
         verifierAccesSite(request.siteId(), authentication);
+        // Rapport de test (anomalie A07) : controle deja fait cote
+        // frontend (saisie filtree + validation avant envoi), repete ici
+        // cote serveur pour tout appel direct de l'API (defense en
+        // profondeur - "a la saisie ET a l'enregistrement").
+        validerTelephone(request.contactDsiTelephone());
 
         boolean isNew = siteRepository.findById(request.siteId()).isEmpty();
         Site site = siteRepository.findById(request.siteId()).orElseGet(Site::new);
@@ -111,6 +116,21 @@ public class AdminSiteService {
         return toSiteResponse(saved);
     }
 
+    // Meme regle que cote frontend (telephoneUtils.js) : 8 chiffres
+    // locaux, ou 9 commencant par "0" - un champ vide reste valide (le
+    // contact DSI est optionnel), seul un texte non vide mais mal forme
+    // est rejete.
+    private void validerTelephone(String telephone) {
+        if (telephone == null || telephone.isBlank()) {
+            return;
+        }
+        String chiffres = telephone.replaceAll("\\D", "");
+        boolean valide = chiffres.length() == 8 || (chiffres.length() == 9 && chiffres.startsWith("0"));
+        if (!valide) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Numéro de téléphone invalide : " + telephone);
+        }
+    }
 
     public void setActive(String siteId, boolean active, String auteur, Authentication authentication) {
         verifierAccesSite(siteId, authentication);

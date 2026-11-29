@@ -30,9 +30,12 @@ public class SiteStatusSnapshotService {
     // ou a defaut le premier equipement du site (meme regle que
     // AnpticStatusService, mais ici calculee pour TOUS les sites d'un
     // coup grace a DISTINCT ON).
+    // traffic_entrant/traffic_sortant : necessaires pour appliquer la
+    // regle "trafic reel" (voir buildSnapshot) - sinon identique a avant.
     private static final String SELECT_ANPTIC_BULK = """
             SELECT DISTINCT ON (ge.siteadmin_id)
-                   ge.siteadmin_id, ge.status, ge.technologie, n.down_since
+                   ge.siteadmin_id, ge.status, ge.technologie, n.down_since,
+                   ge.traffic_entrant, ge.traffic_sortant
             FROM public.geo_equipement ge
             JOIN public.nodes n ON n.id = ge.object_id
             ORDER BY ge.siteadmin_id,
@@ -40,10 +43,19 @@ public class SiteStatusSnapshotService {
                      ge.object_id
             """;
 
+    // down_since (jointure sur nodes, meme principe que pour l'ANPTIC) :
+    // sert a determiner depuis quand le LAN d'un site est reellement en
+    // panne (rapport de test, anomalie A08 - avant ce correctif, une
+    // alerte LAN affichait toujours "a l'instant", recalculee a chaque
+    // rafraichissement, jamais la vraie date de debut de panne). LEFT
+    // JOIN (pas INNER) : un equipement present dans object_properties
+    // mais sans ligne nodes correspondante doit rester compte dans les
+    // totaux/pannes du site, simplement sans down_since disponible.
     private static final String SELECT_STATUTS_EQUIPEMENTS = """
-            SELECT object_id, status
-            FROM public.object_properties
-            WHERE object_id IN (:ids)
+            SELECT op.object_id, op.status, n.down_since
+            FROM public.object_properties op
+            LEFT JOIN public.nodes n ON n.id = op.object_id
+            WHERE op.object_id IN (:ids)
             """;
 
     private final SiteRepository siteRepository;
@@ -71,7 +83,9 @@ public class SiteStatusSnapshotService {
             anpticBySiteAdminId.put(siteAdminId, new AnpticRow(
                     (Integer) rs.getObject("status"),
                     rs.getString("technologie"),
-                    rs.getLong("down_since")
+                    rs.getLong("down_since"),
+                    rs.getString("traffic_entrant"),
+                    rs.getString("traffic_sortant")
             ));
         });
 
@@ -90,11 +104,12 @@ public class SiteStatusSnapshotService {
                 .distinct()
                 .toList();
 
-        Map<Integer, Integer> statutParObjectId = new HashMap<>();
+        Map<Integer, EquipementStatutRow> statutParObjectId = new HashMap<>();
         if (!tousLesObjectIds.isEmpty()) {
             netxmsNamedJdbcTemplate.query(SELECT_STATUTS_EQUIPEMENTS,
                     new MapSqlParameterSource("ids", tousLesObjectIds), rs -> {
-                        statutParObjectId.put(rs.getInt("object_id"), (Integer) rs.getObject("status"));
+                        statutParObjectId.put(rs.getInt("object_id"), new EquipementStatutRow(
+                                (Integer) rs.getObject("status"), rs.getLong("down_since")));
                     });
         }
 
@@ -110,7 +125,7 @@ public class SiteStatusSnapshotService {
     private SiteStatusSnapshot buildSnapshot(Site site,
                                               Map<Integer, AnpticRow> anpticBySiteAdminId,
                                               Map<String, List<Equipment>> equipmentsBySiteId,
-                                              Map<Integer, Integer> statutParObjectId) {
+                                              Map<Integer, EquipementStatutRow> statutParObjectId) {
         NodeStatus anpticStatus = NodeStatus.UNKNOWN;
         String technologie = null;
         Instant indisponibleDepuis = null;
@@ -130,12 +145,35 @@ public class SiteStatusSnapshotService {
         if (site.getNetxmsNodeId() != null) {
             AnpticRow row = anpticBySiteAdminId.get(site.getNetxmsNodeId());
             if (row != null) {
-                anpticStatus = NodeStatus.fromNetXmsSeverityCode(row.status());
                 technologie = row.technologie();
+
+                // BUG CORRIGE (rapport de test, anomalie A03) : "Mon site"
+                // (AnpticStatusService) traite un equipement comme
+                // disponible des qu'un trafic reel est mesure, MEME SI le
+                // statut NetXMS brut n'est pas Normal (beaucoup
+                // d'equipements n'ont pas de supervision active bien
+                // configuree - regle produit deja validee). Jusqu'ici
+                // cette regle n'etait appliquee QUE sur cette page : un
+                // meme site pouvait donc s'afficher "Actif" sur Mon site
+                // et "Indisponible" sur Alertes/Carte/tableau de bord
+                // (qui passent tous par ce service-ci, SANS cette regle).
+                // Appliquee ici aussi pour que TOUT le reseau soit
+                // coherent avec "Mon site", plutot que l'inverse.
+                Double debitSortant = AnpticStatusService.parseNombre(row.trafficSortant());
+                Double debitEntrant = AnpticStatusService.parseNombre(row.trafficEntrant());
+                boolean trafficReel = (debitSortant != null && debitSortant > 0)
+                        || (debitEntrant != null && debitEntrant > 0);
+
+                anpticStatus = trafficReel ? NodeStatus.OK : NodeStatus.fromNetXmsSeverityCode(row.status());
                 if (anpticStatus != NodeStatus.OK && row.downSince() != 0) {
                     indisponibleDepuis = Instant.ofEpochSecond(row.downSince());
                 }
-                codeAnptic = row.status();
+                // Gravite fine (Critique/Majeur/Moyen) basee sur le MEME
+                // statut effectif (apres regle trafic), pas le code brut
+                // seul - sinon anpticStatus=OK mais graviteAnptic=CRITIQUE
+                // recreerait une incoherence equivalente ailleurs (tri des
+                // alertes, categories du tableau de bord).
+                codeAnptic = trafficReel ? 0 : row.status();
                 graviteSite = SiteGravite.combiner(graviteSite, codeAnptic);
             }
         }
@@ -145,10 +183,21 @@ public class SiteStatusSnapshotService {
         int total = equipements.size();
         int actifs = 0;
         SiteGravite graviteLan = null;
+        // Rapport de test, anomalie A08 : date de debut de panne LAN la
+        // plus ancienne parmi les equipements actuellement en panne du
+        // site - remplace l'ancien "Instant.now()" fixe (recalcule a
+        // chaque rafraichissement, donc toujours "a l'instant").
+        Instant lanIndisponibleDepuis = null;
         for (Equipment eq : equipements) {
-            Integer rawStatus = statutParObjectId.get(eq.getNetxmsObjectId());
+            EquipementStatutRow ligne = statutParObjectId.get(eq.getNetxmsObjectId());
+            Integer rawStatus = ligne != null ? ligne.status() : null;
             if (NodeStatus.fromNetXmsSeverityCode(rawStatus) == NodeStatus.OK) {
                 actifs++;
+            } else if (ligne != null && ligne.downSince() != 0) {
+                Instant depuis = Instant.ofEpochSecond(ligne.downSince());
+                if (lanIndisponibleDepuis == null || depuis.isBefore(lanIndisponibleDepuis)) {
+                    lanIndisponibleDepuis = depuis;
+                }
             }
             graviteSite = SiteGravite.combiner(graviteSite, rawStatus);
             graviteLan = SiteGravite.combiner(graviteLan, rawStatus);
@@ -160,8 +209,12 @@ public class SiteStatusSnapshotService {
                 : NodeStatus.WARN;
 
         return new SiteStatusSnapshot(site, anpticStatus, technologie, indisponibleDepuis, lanStatus, pannes, total,
-                SiteGravite.finaliser(graviteSite), graviteAnptic, SiteGravite.finaliser(graviteLan));
+                SiteGravite.finaliser(graviteSite), graviteAnptic, SiteGravite.finaliser(graviteLan),
+                lanIndisponibleDepuis);
     }
 
-    private record AnpticRow(Integer status, String technologie, long downSince) {}
+    private record AnpticRow(Integer status, String technologie, long downSince,
+                              String trafficEntrant, String trafficSortant) {}
+
+    private record EquipementStatutRow(Integer status, long downSince) {}
 }

@@ -20,7 +20,8 @@ public record SiteStatusSnapshot(
         int lanEquipementsTotal,
         SiteGravite graviteSite,
         SiteGravite graviteAnptic,
-        SiteGravite graviteLan
+        SiteGravite graviteLan,
+        Instant lanIndisponibleDepuis   // null si LAN OK ou donnee absente
 ) {
     public NodeStatus statutGlobal() {
         return NodeStatus.worstOf(anpticStatus, lanStatus);

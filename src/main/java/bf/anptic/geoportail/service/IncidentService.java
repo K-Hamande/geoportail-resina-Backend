@@ -57,7 +57,15 @@ public class IncidentService {
                         s.lanStatus(),
                         s.graviteLan(),
                         s.lanEquipementsEnPanne() + " équipement(s) hors service sur " + s.lanEquipementsTotal(),
-                        Instant.now()
+                        // BUG CORRIGE (rapport de test, anomalie A08) :
+                        // auparavant toujours Instant.now() ici, recalcule
+                        // a chaque rafraichissement - une alerte LAN
+                        // affichait donc en permanence "a l'instant", peu
+                        // importe depuis quand le probleme existait
+                        // vraiment. Utilise maintenant la vraie date de
+                        // debut de panne (la plus ancienne parmi les
+                        // equipements en panne du site), comme pour ANPTIC.
+                        s.lanIndisponibleDepuis() != null ? s.lanIndisponibleDepuis() : Instant.now()
                 ));
             }
         }
